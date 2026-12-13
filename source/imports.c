@@ -42,6 +42,8 @@
 #include <switch.h>
 
 #include "config.h"
+#include "crash.h"
+#include "hcr_log.h"
 #include "so_util.h"
 #include "util.h"
 #include "error.h"
@@ -66,7 +68,9 @@ extern int *__errno(void);
 // the global stack canary the game and libc++_shared read (compiled with the
 // -fstack-protector global-variable model, not the TLS one)
 uintptr_t __stack_chk_guard = (uintptr_t)0x000a0b0c0d0e0f00ull;
-void __stack_chk_fail_fake(void) { fatal_error("stack smashing detected"); }
+void __stack_chk_fail_fake(void) {
+  hcr_crash_exit((uintptr_t)__builtin_return_address(0), "stack smashing detected");
+}
 
 // ---------------------------------------------------------------------------
 // pairip: satisfy the vestigial native-VM import. No game code reaches it.
@@ -78,13 +82,24 @@ static long ExecuteProgram_stub(void *a, void *b, void *c, void *d) {
 }
 #endif
 
+// Android log priorities: 5 = WARN, 6 = ERROR, 7 = FATAL. Only these reach
+// hcr_nx.log, so the lines just before an abort are kept without flooding it.
+#define HCR_ANDROID_LOG_WARN 5
+
 static int android_log_print_fake(int prio, const char *tag, const char *fmt, ...) {
-  (void)prio; (void)tag; (void)fmt;
+  if (prio < HCR_ANDROID_LOG_WARN || !fmt) return 0;
+  char buf[512];
+  va_list va;
+  va_start(va, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, va);
+  va_end(va);
+  hcr_logf(prio >= 6 ? "E" : "W", tag ? tag : "game", "%s", buf);
   return 0;
 }
 
 static int android_log_write_fake(int prio, const char *tag, const char *text) {
-  (void)prio; (void)tag; (void)text;
+  if (prio < HCR_ANDROID_LOG_WARN || !text) return 0;
+  hcr_logf(prio >= 6 ? "E" : "W", tag ? tag : "game", "%s", text);
   return 0;
 }
 
@@ -96,6 +111,9 @@ static void android_log_assert_fake(const char *cond, const char *tag, const cha
     vsnprintf(buf, sizeof(buf), fmt, va);
     va_end(va);
   }
+  hcr_crash_report((uintptr_t)__builtin_return_address(0),
+                   "__android_log_assert [%s]: %s | %s", tag ? tag : "MyGame",
+                   cond ? cond : "", buf);
   fatal_error("assert failed [%s]: %s\n%s", tag ? tag : "MyGame",
               cond ? cond : "", buf);
 }
@@ -275,7 +293,9 @@ static size_t wcsxfrm_l_fake(wchar_t *dst, const wchar_t *src, size_t n, void *l
 // ---------------------------------------------------------------------------
 // misc libc gaps / stubs
 // ---------------------------------------------------------------------------
-static void abort_fake(void) { abort(); }
+static void abort_fake(void) {
+  hcr_crash_exit((uintptr_t)__builtin_return_address(0), "abort() called by libgame");
+}
 
 static int getpid_fake(void) { return 1; }
 static int sched_yield_fake(void) { svcSleepThread(0); return 0; }

@@ -30,6 +30,8 @@
 #include "opensles.h"
 #include "installer.h"
 #include "hcr_http.h"
+#include "crash.h"
+#include "hcr_log.h"
 
 static void *heap_so_base = NULL;
 static size_t heap_so_limit = 0;
@@ -43,7 +45,7 @@ alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 
 void __libnx_exception_handler(ThreadExceptionDump *ctx) {
-  (void)ctx;
+  hcr_crash_report_exception(ctx);
   svcExitProcess();
 }
 
@@ -686,6 +688,32 @@ static void update_input(void) {
 }
 
 int main(void) {
+  hcr_log_init();
+  {
+    extern char *fake_heap_start;
+    extern char *fake_heap_end;
+    HLOGI("BOOT", "hcr_nx start, applet_type=%d heap=%zu MiB so_reserve=%zu MiB",
+          (int)appletGetAppletType(),
+          (size_t)(fake_heap_end - fake_heap_start) >> 20, heap_so_limit >> 20);
+  }
+
+  // Applet (album) mode only gets the small library-applet memory pool:
+  // libgame.so runs out of memory (operator new -> std::bad_alloc ->
+  // std::terminate -> abort) a few seconds after start, and on current
+  // firmware qlaunch aborts (2144-0001) when the library applet dies.
+  // Stop here, before the game starts any thread, so the exit stays clean.
+  const AppletType applet_type = appletGetAppletType();
+  if (applet_type != AppletType_Application &&
+      applet_type != AppletType_SystemApplication) {
+    HLOGE("BOOT", "refusing to start in applet mode (applet_type=%d)", (int)applet_type);
+    hcr_log_flush();
+    fatal_error("hcr_nx is running in applet mode (Album / applet_type=%d).\n\n"
+                "Applet mode does not have enough memory for the game.\n"
+                "Start it through a title override instead:\n"
+                "hold R while launching any installed game, then pick\n"
+                "hcr_nx from the Homebrew Menu.", (int)applet_type);
+  }
+
   if (read_config(CONFIG_NAME) != 0)
     write_config(CONFIG_NAME);
 
@@ -706,6 +734,9 @@ int main(void) {
   so_remaining = heap_so_limit;
   if (load_module(&game_mod, SO_NAME) < 0)
     fatal_error("Could not load\n%s.", SO_NAME);
+  hcr_crash_set_game_module((uintptr_t)game_mod.load_virtbase, game_mod.load_size);
+  HLOGI("BOOT", "libgame.so mapped at %p size=0x%zx", game_mod.load_virtbase,
+        game_mod.load_size);
 
   // libgame.so bundles its C++ runtime; only its Android/Bionic imports need shims.
   if (vpl_resolve_imports(&game_mod) != 0)
@@ -720,6 +751,8 @@ int main(void) {
 
   tls_setup_guard();
 
+  // From here libgame.so may own threads that are never joined.
+  hcr_crash_set_game_started();
   so_execute_init_array(&game_mod);
   so_free_temp(&game_mod);
 
@@ -798,7 +831,10 @@ int main(void) {
   hcr_http_exit();
   plExit();
 
-  extern void NX_NORETURN __libnx_exit(int rc);
-  __libnx_exit(0);
+  // Do not return to hbloader: libgame.so threads are still alive and would
+  // run on top of the unmapped NRO. Terminate the whole process instead.
+  HLOGI("BOOT", "normal exit");
+  hcr_log_shutdown();
+  hcr_terminate_process();
   return 0;
 }
