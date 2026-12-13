@@ -178,6 +178,10 @@ enum {
   BIONIC_C_XDIGIT = 0x40,
 };
 static unsigned char bionic_ctype[257];
+// Bionic declares `const char *_ctype_`: the symbol is a pointer variable to
+// the table, and callers read (_ctype_ + 1)[c]. Exporting the table itself
+// made code read table bytes as a pointer (crash after loading in 1.75.0).
+static const unsigned char *bionic_ctype_ptr = bionic_ctype;
 static int h_errno_fake;
 static void init_bionic_ctype(void) {
   static int ready;
@@ -583,7 +587,7 @@ DynLibFunction dynlib_functions[] = {
   { "__read_chk", (uintptr_t)&__read_chk_fake },
   { "__ctype_get_mb_cur_max", (uintptr_t)&__ctype_get_mb_cur_max_fake },
   { "__get_h_errno", (uintptr_t)&__get_h_errno_fake },
-  { "_ctype_", (uintptr_t)(bionic_ctype + 1) },
+  { "_ctype_", (uintptr_t)&bionic_ctype_ptr },
   { "open", (uintptr_t)&open_fake },
   { "read", (uintptr_t)&read_fake },
   { "close", (uintptr_t)&close_fake },

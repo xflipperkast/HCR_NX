@@ -355,9 +355,21 @@ static const ShopCatalogItem original_shop_catalog[] = {
 _Static_assert(sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]) == 69,
                "classes2.dex shop catalog count changed");
 
+// Image sizes identify which libgame.so build is loaded.
+#define HCR_LOAD_SIZE_1711_ORIGINAL 0x817000
+#define HCR_LOAD_SIZE_1711_MODDED   0x8da000
+#define HCR_LOAD_SIZE_1750_ORIGINAL 0xa98000
+
 int hcr_lookup_shop_reward(const char *id, HcrShopReward *reward) {
   if (!id || !reward)
     return 0;
+
+  // 1.75.0: the shop is listed so native code can index it, but grants nothing.
+  if (game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL) {
+    reward->kind = HCR_SHOP_REWARD_NONE;
+    reward->amount = 0;
+    return 0;
+  }
 
   const size_t count = sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]);
   for (size_t i = 0; i < count; i++) {
@@ -398,9 +410,13 @@ static void format_shop_amount(char out[24], int value) {
   out[dst] = 0;
 }
 
+static const char *offline_shop_price(void) {
+  return game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL ? "N/A" : "FREE";
+}
+
 static void set_offline_shop_price(const char *id) {
   void *id_ref = jni_make_string(id);
-  void *price_ref = jni_make_string("FREE");
+  void *price_ref = jni_make_string(offline_shop_price());
   void *currency_ref = jni_make_string("");
   nativeSetInAppItemPrice(fake_env, jni_make_thiz(), id_ref, price_ref);
   nativeSetInAppItemCurrencyCode(fake_env, jni_make_thiz(), id_ref, currency_ref);
@@ -415,7 +431,7 @@ static void set_offline_shop_price(const char *id) {
 static void initialize_offline_popup_offer(const char *id) {
   if (!id || !*id || !nativeSetInAppItem) return;
   void *args[5] = {
-    jni_make_string(id), jni_make_string("FREE"), jni_make_string(""),
+    jni_make_string(id), jni_make_string(offline_shop_price()), jni_make_string(""),
     jni_make_string(""), jni_make_string(""),
   };
   nativeSetInAppItem(fake_env, jni_make_thiz(), args[0], args[1], args[2], args[3], args[4],
@@ -425,7 +441,8 @@ static void initialize_offline_popup_offer(const char *id) {
 }
 
 static void initialize_original_shop_catalog(void) {
-  if (game_mod.load_size != 0x817000) return;
+  if (game_mod.load_size != HCR_LOAD_SIZE_1711_ORIGINAL &&
+      game_mod.load_size != HCR_LOAD_SIZE_1750_ORIGINAL) return;
   if (!nativeSetInAppItem || !nativeSetInAppItemPrice ||
       !nativeSetInAppItemCurrencyCode)
     fatal_error("Original HCR shop exports are missing.");
@@ -441,7 +458,7 @@ static void initialize_original_shop_catalog(void) {
     format_shop_amount(amount, item->amount);
 
     void *args[5] = {
-      jni_make_string(item->id), jni_make_string("FREE"),
+      jni_make_string(item->id), jni_make_string(offline_shop_price()),
       jni_make_string(amount), jni_make_string(item->bonus),
       jni_make_string(item->icon),
     };
@@ -455,12 +472,12 @@ static void initialize_original_shop_catalog(void) {
   }
 }
 
-// HCR 1.71.1's offline startup can construct no daily-event card, then pass
-// that null card to cocos2d::Node::addChild. Android's Java layer normally
-// supplies the event before this UI path runs. Keep every non-null addChild
-// call intact and return only from this assertion-only null path.
+// HCR's offline startup can construct no daily-event card, then pass that null
+// card to cocos2d::Node::addChild. Android's Java layer normally supplies the
+// event before this UI path runs. Keep every non-null addChild call intact and
+// return only from this assertion-only null path. The offset and first
+// instruction differ per build; never write one build's offset into another.
 static void patch_optional_daily_event_node(void) {
-  enum { HCR_NULL_CHILD_PATH = 0x66d824 };
   static const u32 null_return[] = {
     0xf9400bf5, // ldr x21, [sp, #16]
     0xa9424ff4, // ldp x20, x19, [sp, #32]
@@ -470,15 +487,23 @@ static void patch_optional_daily_event_node(void) {
     0xd503201f, 0xd503201f, 0xd503201f,
   };
   _Static_assert(sizeof(null_return) == 11 * sizeof(u32), "unexpected patch size");
-  // This guard is specific to the modded 1.71.1 binary. The original APK has
-  // a different image layout; never write an offset from another build into it.
-  if (game_mod.load_size != 0x8da000) {
+
+  size_t offset;
+  u32 first;
+  if (game_mod.load_size == HCR_LOAD_SIZE_1711_MODDED) {
+    offset = 0x66d824;
+    first = 0x90ffdb61u;
+  } else if (game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL) {
+    offset = 0x805814;
+    first = 0xb0ffd041u;
+  } else {
     return;
   }
-  u32 *site = (u32 *)((uintptr_t)game_mod.load_base + HCR_NULL_CHILD_PATH);
-  if (HCR_NULL_CHILD_PATH + sizeof(null_return) > game_mod.load_size ||
-      site[-1] != 0xb5000181u || site[0] != 0x90ffdb61u)
-    fatal_error("Unsupported HCR 1.71.1 libgame.so build.");
+
+  u32 *site = (u32 *)((uintptr_t)game_mod.load_base + offset);
+  if (offset + sizeof(null_return) > game_mod.load_size ||
+      site[-1] != 0xb5000181u || site[0] != first)
+    fatal_error("Unsupported libgame.so build.");
   memcpy(site, null_return, sizeof(null_return));
 }
 

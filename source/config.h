@@ -12,7 +12,7 @@
 // that keeps decoded textures/audio and native scene state resident.
 #define MEMORY_MB 1024
 
-// Hill Climb Racing 1.71.1 is a self-contained Cocos2d-x native module.
+// Hill Climb Racing (1.71.1 and 1.75.0) is a self-contained Cocos2d-x native module.
 #define SO_NAME "libgame.so"
 #define DATA_DIR "."
 #define GAME_APK "hcr.apk"
