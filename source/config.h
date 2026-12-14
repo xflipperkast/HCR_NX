@@ -51,6 +51,11 @@ typedef struct {
   int screen_height;
   int language;
   int cursor_speed; // virtual pointer speed (docked / no-touch play)
+  int ui_nav;              // 1 = game's own controller menu navigation, 0 = legacy
+  int ctrl_type;           // controller type reported to the game (2..5, 5 = generic)
+  int nav_deadzone;        // left stick menu deadzone, percent of full tilt
+  int nav_repeat_delay_ms; // held direction: delay before the first repeat
+  int nav_repeat_rate_ms;  // held direction: time between repeats
   int audio_rate;   // CRIWARE master-mix output rate (Hz); its content is ~32000,
                     // not the 44100 it requests -> playing at 44100 = fast-forward
 } Config;

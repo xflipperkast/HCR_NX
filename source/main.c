@@ -32,6 +32,7 @@
 #include "hcr_http.h"
 #include "crash.h"
 #include "hcr_log.h"
+#include "ui_input.h"
 
 static void *heap_so_base = NULL;
 static size_t heap_so_limit = 0;
@@ -207,6 +208,9 @@ static void (*nativeSetInAppItemCurrencyCode)(void *env, void *cls, void *id, vo
 // HCR's own Android controller bridge: (keyCode, pressed). Unlike
 // Cocos2dxRenderer.nativeKeyDown this receives both press and release.
 static void (*nativeHcrControllerKeyEvent)(void *env, void *cls, int keycode, int pressed);
+// HCR's controller (dis)connection bridge: (connected, type). Wakes the game's
+// own controller menu-navigation layer; see ui_input.c.
+static void (*nativeHcrControllerConnection)(void *env, void *cls, uint8_t connected, int type);
 // cocos GameControllerAdapter signatures: the first arg after (env,cls) is the
 // controller's vendor-name jstring, used to look the controller up -- passing
 // anything else drops the event.
@@ -261,6 +265,8 @@ static void resolve_entry_points(void) {
       "Java_com_fingersoft_game_MainActivity_setInAppItemCurrencyCode");
   RESOLVE_OPTIONAL(nativeHcrControllerKeyEvent,
       "Java_com_fingersoft_game_MainActivity_onControllerKeyEvent");
+  RESOLVE_OPTIONAL(nativeHcrControllerConnection,
+      "Java_com_fingersoft_game_MainActivity_onControllerConnectionEvent");
 #define GC "Java_org_cocos2dx_lib_GameControllerAdapter_"
   RESOLVE_OPTIONAL(nativeControllerConnected, GC "nativeControllerConnected");
   RESOLVE_OPTIONAL(nativeControllerButtonEvent, GC "nativeControllerButtonEvent");
@@ -553,7 +559,16 @@ static void update_input(void) {
   // nativeKeyDown entry point only handles KEYCODE_BACK (4) and KEYCODE_MENU
   // (82), so START (108) is ignored. Route + through BACK, which reaches HCR's
   // normal keypad-back path used by the in-game pause/back flow.
-  if ((pressed & HidNpadButton_Plus) && nativeKeyDown) {
+  //
+  // With the native menu layer (ui_input.c) active, A/B/D-pad/left stick drive
+  // menu focus outside of driving, and both + and - pause while driving.
+  HidTouchScreenState st = {0};
+  int nt = hidGetTouchScreenStates(&st, 1) ? st.count : 0;
+  const UiFrame ui = ui_input_update(b, padGetStickPos(&pad, 0).x,
+                                     padGetStickPos(&pad, 0).y, nt > 0);
+  const int legacy = ui.ctx == UI_CTX_LEGACY;
+
+  if (legacy && (pressed & HidNpadButton_Plus) && nativeKeyDown) {
     nativeKeyDown(fake_env, renderer_cls, AKEYCODE_BACK);
   }
 
@@ -580,7 +595,7 @@ static void update_input(void) {
       {HidNpadButton_Minus, AKEYCODE_BUTTON_SELECT},
     };
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
-      if (pressed & keys[i].button)
+      if ((pressed & keys[i].button) && (legacy || keys[i].button != HidNpadButton_Minus))
         nativeKeyDown(fake_env, renderer_cls, keys[i].keycode);
   }
 
@@ -596,7 +611,7 @@ static void update_input(void) {
   if (sy > -dz && sy < dz) sy = 0.0f;
   if (sx > 1.f) sx = 1.f; else if (sx < -1.f) sx = -1.f;
   if (sy > 1.f) sy = 1.f; else if (sy < -1.f) sy = -1.f;
-  int stick_move = (sx != 0.0f || sy != 0.0f);
+  int stick_move = ui.allow_drive_stick && (sx != 0.0f || sy != 0.0f);
 
   // --- hidden right-stick cursor ---------------------------------------------
   {
@@ -618,8 +633,6 @@ static void update_input(void) {
   TouchPtr pnew[4] = {{0}};
 
   // pointer 0: real touchscreen (now with proper move, so drag works)
-  HidTouchScreenState st = {0};
-  int nt = hidGetTouchScreenStates(&st, 1) ? st.count : 0;
   if (nt > 0) {
     pnew[0].active = 1;
     pnew[0].x = clampf(st.touches[0].x * (screen_width / 1280.0f), 0, screen_width);
@@ -646,12 +659,13 @@ static void update_input(void) {
 
   // HCR's native controls are touchscreen buttons at the bottom corners.
   // Map Switch controls to held pedal touches: ZL or B = brake, ZR or A = gas.
-  if (b & (HidNpadButton_ZL | HidNpadButton_B)) {
+  // ui.drive_buttons drops A/B outside of driving when menu navigation is on.
+  if (ui.drive_buttons & (HidNpadButton_ZL | HidNpadButton_B)) {
     pnew[2].active = 1;
     pnew[2].x = screen_width * 0.16f;
     pnew[2].y = screen_height * 0.82f;
   }
-  if (b & (HidNpadButton_ZR | HidNpadButton_A)) {
+  if (ui.drive_buttons & (HidNpadButton_ZR | HidNpadButton_A)) {
     pnew[3].active = 1;
     pnew[3].x = screen_width * 0.84f;
     pnew[3].y = screen_height * 0.82f;
@@ -806,6 +820,20 @@ int main(void) {
   if (nativeControllerConnected) {
     g_ctrl_name = jni_make_string("Nintendo Switch Controller");
     nativeControllerConnected(fake_env, renderer_cls, g_ctrl_name, 0);
+  }
+
+  // Wake HCR's own controller menu navigation (1.75.0); other builds keep the
+  // legacy touch-corner mapping.
+  {
+    const UiInputInit ui_init = {
+      .env = fake_env, .cls = renderer_cls,
+      .key_event = nativeHcrControllerKeyEvent,
+      .connect = nativeHcrControllerConnection,
+      .key_down = nativeKeyDown,
+      .base = (uintptr_t)game_mod.load_virtbase,
+      .load_size = game_mod.load_size,
+    };
+    ui_input_init(&ui_init);
   }
 
   // Startup-only completion gates have now been delivered. From this point on

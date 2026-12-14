@@ -18,6 +18,11 @@
   CONFIG_VAR_INT(screen_height); \
   CONFIG_VAR_INT(language); \
   CONFIG_VAR_INT(cursor_speed); \
+  CONFIG_VAR_INT(ui_nav); \
+  CONFIG_VAR_INT(ctrl_type); \
+  CONFIG_VAR_INT(nav_deadzone); \
+  CONFIG_VAR_INT(nav_repeat_delay_ms); \
+  CONFIG_VAR_INT(nav_repeat_rate_ms); \
   CONFIG_VAR_INT(audio_rate);
 
 Config config;
@@ -40,6 +45,11 @@ int read_config(const char *file) {
   config.screen_height = -1;
   config.language = LANG_EN;
   config.cursor_speed = 32;
+  config.ui_nav = 1;
+  config.ctrl_type = 5;
+  config.nav_deadzone = 50;
+  config.nav_repeat_delay_ms = 400;
+  config.nav_repeat_rate_ms = 120;
   config.audio_rate = 0; // 0 = honor CRIWARE's requested player rate (44100).
                          // Only set a value here if the audio speed still needs
                          // tuning after the clock_nanosleep fix.
