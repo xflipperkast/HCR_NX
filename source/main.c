@@ -199,10 +199,15 @@ static void (*nativeConsentInfoFinished)(void *env, void *cls);
 static void (*nativeConsentFlowFinished)(void *env, void *cls);
 static void (*nativeReturnPopupOfferJson)(void *env, void *cls, void *json);
 static void (*nativeReturnMissionJson)(void *env, void *cls, void *json);
+// MainActivity.setInAppItem(String x5, boolean x5, int bundle, int itemType).
+// 1.71.1's Java passes no itemType and 1.75.0's native code ignores it; it is
+// passed anyway so the call matches the 1.75.0 Java signature.
 static void (*nativeSetInAppItem)(void *env, void *cls,
     void *id, void *price, void *amount, void *bonus, void *icon,
     uint8_t ad_free, uint8_t unknown, uint8_t special,
-    uint8_t gems, uint8_t paints, int bundle);
+    uint8_t gems, uint8_t paints, int bundle, int item_type);
+// 1.75.0 only: NewBillingHandle.initIapItem calls this for OneTimeUse items.
+static void (*nativeSetInAppItemType)(void *env, void *cls, void *id, int item_type);
 static void (*nativeSetInAppItemPrice)(void *env, void *cls, void *id, void *price);
 static void (*nativeSetInAppItemCurrencyCode)(void *env, void *cls, void *id, void *currency);
 // HCR's own Android controller bridge: (keyCode, pressed). Unlike
@@ -259,6 +264,8 @@ static void resolve_entry_points(void) {
       "Java_com_fingersoft_game_MainActivity_returnMissionJson");
   RESOLVE_OPTIONAL(nativeSetInAppItem,
       "Java_com_fingersoft_game_MainActivity_setInAppItem");
+  RESOLVE_OPTIONAL(nativeSetInAppItemType,
+      "Java_com_fingersoft_game_MainActivity_setInAppItemType");
   RESOLVE_OPTIONAL(nativeSetInAppItemPrice,
       "Java_com_fingersoft_game_MainActivity_setInAppItemPrice");
   RESOLVE_OPTIONAL(nativeSetInAppItemCurrencyCode,
@@ -285,7 +292,7 @@ typedef struct {
   int bundle;
 } ShopCatalogItem;
 
-// Exact catalog from NewBillingHandle.Init() in classes2.dex. Android invokes
+// Exact 1.71.1 catalog from NewBillingHandle.Init() in classes2.dex. Android invokes
 // setInAppItem() for these 69 entries before connecting to Google Play. This
 // port does not execute Dalvik bytecode, so replay that required Java->native
 // initialization directly; otherwise the native shop indexes an empty vector.
@@ -362,6 +369,119 @@ static const ShopCatalogItem original_shop_catalog[] = {
 };
 _Static_assert(sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]) == 69,
                "classes2.dex shop catalog count changed");
+
+// NewBillingHandle$IapItemType ordinals (1.75.0 classes.dex).
+enum {
+  IAP_TYPE_NONE, IAP_TYPE_GEMS, IAP_TYPE_PAINTS, IAP_TYPE_COINS,
+  IAP_TYPE_ADSKIPS, IAP_TYPE_SPECIAL_OFFER, IAP_TYPE_ONE_TIME_USE,
+};
+
+typedef struct {
+  ShopCatalogItem item;
+  int type;  // IAP_TYPE_*: initIapItem's explicit type, else Gems/Paints/Coins
+} ShopCatalogItemTyped;
+
+// Exact 1.75.0 catalog: the 92 initIapItem() calls of NewBillingHandle.Init()
+// in classes.dex, in call order. 1.75.0's ShopView picks its rows by counting
+// back from the end of this list, so registering the shorter 1.71.1 catalog
+// makes it index before the start of the vector and crash (GET COINS).
+// Ad-skip amounts are AdSkipsUtils.getStoreItemAmounts()'s built-in defaults.
+static const ShopCatalogItemTyped shop_catalog_1750[] = {
+  { { "com.fingersoft.hillclimb.adfree_t1", "", "coin0", 100000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_t2", "", "coin1", 300000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_t3", "", "coin2", 500000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_150000coins", "", "coin0", 150000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_300000coins", "+25%", "coin1", 300000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_750000coins", "+99%", "coin2", 750000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_2000000coins", "+166%", "coin3", 2000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_4000000coins", "+212%", "coin4", 4000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_8000000coins", "+308%", "coin5", 8000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_20000000coins", "+431%", "coin6", 20000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_300000coins", "", "coin0", 300000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_600000coins", "+25%", "coin1", 600000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_1500000coins", "+99%", "coin2", 1500000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_4000000coins", "+166%", "coin3", 4000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_8000000coins", "+212%", "coin4", 8000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_16000000coins", "+308%", "coin5", 16000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_40000000coins", "+431%", "coin6", 40000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_600000coins", "", "coin1", 600000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_1200000coins", "+25%", "coin1", 1200000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_3000000coins", "+99%", "coin2", 3000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_8000000coins", "+166%", "coin3", 8000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_16000000coins", "+212%", "coin4", 16000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_32000000coins", "+308%", "coin5", 32000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_80000000coins", "+431%", "coin6", 80000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_1200000coins", "", "coin1", 1200000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_2400000coins", "+25%", "coin1", 2400000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_6000000coins", "+99%", "coin2", 6000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_16000000coins", "+166%", "coin3", 16000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_32000000coins", "+212%", "coin4", 32000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_64000000coins", "+308%", "coin5", 64000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_160000000coins", "+431%", "coin6", 160000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_500gems", "", "diamond1", 500, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_2000gems", "+132%", "diamond2", 2000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_5000gems", "+199%", "diamond3", 5000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_11000gems", "+219%", "diamond4", 11000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_23000gems", "+305%", "diamond5", 23000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_40000gems", "+318%", "diamond6", 40000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_1000gems", "", "diamond1", 1000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_3000gems", "+99%", "diamond2", 3000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_6000gems", "+119%", "diamond3", 6000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_15000gems", "+149%", "diamond4", 15000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_26000gems", "+172%", "diamond5", 26000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_50000gems", "+199%", "diamond6", 50000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_1000gems_v2", "", "diamond1", 1000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_3000gems_v2", "+99%", "diamond2", 3000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_6000gems_v2", "+119%", "diamond3", 6000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.paint1", "", "paint1", 60, 0, 0, 0, 0, 1, 0 }, 2 },
+  { { "com.fingersoft.hillclimb.paint2", "", "paint2", 160, 0, 0, 0, 0, 1, 0 }, 2 },
+  { { "com.fingersoft.hillclimb.paint3", "", "paint3", 330, 0, 0, 0, 0, 1, 0 }, 2 },
+  { { "com.fingersoft.hillclimb.quest.t1", "", "coin0", 100000, 0, 0, 0, 0, 0, 0 }, 6 },
+  { { "com.fingersoft.hillclimb.quest.st1", "", "", 0, 0, 0, 0, 0, 0, 510 }, 6 },
+  { { "com.fingersoft.hillclimb.quest.st2", "", "", 0, 0, 0, 0, 0, 0, 511 }, 6 },
+  { { "com.fingersoft.hillclimb.specialoffer1", "", "coin2", 100000000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.specialoffer2", "", "coin2", 20000000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.specialoffer3", "", "coin2", 5000000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.specialoffer1gems", "+232%", "diamond2", 30000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.special_garage1", "", "bundle1", 0, 0, 0, 0, 1, 0, 1 }, 1 },
+  { { "com.fingersoft.hillclimb.special_garage2", "", "bundle1", 0, 0, 0, 0, 1, 0, 2 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle10", "", "", 0, 0, 0, 0, 1, 0, 10 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle11", "", "", 0, 0, 0, 0, 1, 0, 11 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle12", "", "", 0, 0, 0, 0, 1, 0, 12 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle13", "", "", 0, 0, 0, 0, 1, 0, 13 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle14", "", "", 0, 0, 0, 0, 1, 0, 14 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle15", "", "", 0, 0, 0, 0, 1, 0, 15 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle16", "", "", 0, 0, 0, 0, 1, 0, 16 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle17", "", "", 0, 0, 0, 0, 1, 0, 17 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle18", "", "", 0, 0, 0, 0, 1, 0, 18 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle19", "", "", 0, 0, 0, 0, 1, 0, 19 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle20", "", "", 0, 0, 0, 0, 1, 0, 20 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle21", "", "", 0, 0, 0, 0, 1, 0, 21 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle22", "", "", 0, 0, 0, 0, 0, 0, 22 }, 3 },
+  { { "com.fingersoft.hillclimb.bundle23", "", "", 0, 0, 0, 0, 0, 0, 23 }, 3 },
+  { { "com.fingersoft.hillclimb.bundle24", "", "", 0, 0, 0, 0, 0, 0, 24 }, 3 },
+  { { "com.fingersoft.hillclimb.bundle24_v2", "", "", 0, 0, 0, 0, 0, 0, 24 }, 3 },
+  { { "com.fingersoft.hillclimb.vehicles141021", "", "", 0, 0, 0, 0, 1, 0, 996 }, 1 },
+  { { "com.fingersoft.hillclimb.stages141021", "", "", 0, 0, 0, 0, 1, 0, 997 }, 1 },
+  { { "com.fingersoft.hillclimb.vehiclesstages141021", "", "", 0, 0, 0, 0, 1, 0, 998 }, 1 },
+  { { "com.fingersoft.hillclimb.offer.starterbigfinger", "", "", 0, 0, 0, 0, 1, 0, 501 }, 5 },
+  { { "com.fingersoft.hillclimb.offer.starterracecar", "", "", 0, 0, 0, 0, 1, 0, 502 }, 5 },
+  { { "com.fingersoft.hillclimb.offer.adskipsbundle1", "", "", 0, 0, 0, 0, 1, 0, 503 }, 5 },
+  { { "com.fingersoft.hillclimb.offer.ufo1", "", "", 0, 0, 0, 0, 1, 0, 504 }, 5 },
+  { { "com.fingersoft.hillclimb.upgrade.vehicle.small", "", "", 0, 0, 0, 0, 1, 0, 505 }, 5 },
+  { { "com.fingersoft.hillclimb.upgrade.vehicle.medium", "", "", 0, 0, 0, 0, 1, 0, 506 }, 5 },
+  { { "com.fingersoft.hillclimb.upgrade.vehicle.large", "", "", 0, 0, 0, 0, 1, 0, 507 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.small", "", "", 0, 0, 0, 0, 1, 0, 508 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.large", "", "", 0, 0, 0, 0, 1, 0, 509 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.small_v2", "", "", 0, 0, 0, 0, 1, 0, 508 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.large_v2", "", "", 0, 0, 0, 0, 1, 0, 509 }, 5 },
+  { { "com.fingersoft.hillclimb.pass.xmas01", "", "", 0, 0, 0, 0, 1, 0, 512 }, 5 },
+  { { "com.fingersoft.hillclimb.adskips1", "", "offer-adskips-small", 15, 0, 0, 0, 0, 0, 0 }, 4 },
+  { { "com.fingersoft.hillclimb.adskips2", "", "offer-adskips-medium", 45, 0, 0, 0, 0, 0, 0 }, 4 },
+  { { "com.fingersoft.hillclimb.adskips3", "", "offer-adskips-large", 300, 0, 0, 0, 0, 0, 0 }, 4 },
+};
+_Static_assert(sizeof(shop_catalog_1750) / sizeof(shop_catalog_1750[0]) == 92,
+               "1.75.0 classes.dex shop catalog count changed");
 
 // Image sizes identify which libgame.so build is loaded.
 #define HCR_LOAD_SIZE_1711_ORIGINAL 0x817000
@@ -443,25 +563,19 @@ static void initialize_offline_popup_offer(const char *id) {
     jni_make_string(""), jni_make_string(""),
   };
   nativeSetInAppItem(fake_env, jni_make_thiz(), args[0], args[1], args[2], args[3], args[4],
-      0, 0, 0, 0, 1, 999);
+      0, 0, 0, 0, 1, 999, IAP_TYPE_GEMS);
   for (size_t i = 0; i < 5; i++) jni_delete_local_ref(args[i]);
   set_offline_shop_price(id);
 }
 
-static void initialize_original_shop_catalog(void) {
-  if (game_mod.load_size != HCR_LOAD_SIZE_1711_ORIGINAL &&
-      game_mod.load_size != HCR_LOAD_SIZE_1750_ORIGINAL) return;
-  if (!nativeSetInAppItem || !nativeSetInAppItemPrice ||
-      !nativeSetInAppItemCurrencyCode)
-    fatal_error("Original HCR shop exports are missing.");
-
-  const size_t count = sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]);
-  char format_check[24];
-  format_shop_amount(format_check, 1000000);
-  if (strcmp(format_check, "1 000 000"))
-    fatal_error("Shop amount formatter self-check failed.");
-  for (size_t i = 0; i < count; i++) {
-    const ShopCatalogItem *item = &original_shop_catalog[i];
+static void register_shop_item(const ShopCatalogItem *item, int type) {
+  // initIapItem order: setInAppItemType (OneTimeUse only), then setInAppItem.
+  if (type == IAP_TYPE_ONE_TIME_USE && nativeSetInAppItemType) {
+    void *id_ref = jni_make_string(item->id);
+    nativeSetInAppItemType(fake_env, jni_make_thiz(), id_ref, type);
+    jni_delete_local_ref(id_ref);
+  }
+  {
     char amount[24];
     format_shop_amount(amount, item->amount);
 
@@ -472,11 +586,39 @@ static void initialize_original_shop_catalog(void) {
     };
     nativeSetInAppItem(fake_env, jni_make_thiz(), args[0], args[1], args[2], args[3], args[4],
         item->ad_free, item->unknown, item->special,
-        item->gems, item->paints, item->bundle);
+        item->gems, item->paints, item->bundle, type);
     for (size_t j = 0; j < 5; j++) jni_delete_local_ref(args[j]);
     // The APK fills these fields later through Google Play's async product
     // query. Supply its own documented fallback immediately on Switch.
     set_offline_shop_price(item->id);
+  }
+}
+
+static void initialize_original_shop_catalog(void) {
+  if (game_mod.load_size != HCR_LOAD_SIZE_1711_ORIGINAL &&
+      game_mod.load_size != HCR_LOAD_SIZE_1750_ORIGINAL) return;
+  if (!nativeSetInAppItem || !nativeSetInAppItemPrice ||
+      !nativeSetInAppItemCurrencyCode)
+    fatal_error("Original HCR shop exports are missing.");
+
+  char format_check[24];
+  format_shop_amount(format_check, 1000000);
+  if (strcmp(format_check, "1 000 000"))
+    fatal_error("Shop amount formatter self-check failed.");
+
+  if (game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL) {
+    const size_t count = sizeof(shop_catalog_1750) / sizeof(shop_catalog_1750[0]);
+    for (size_t i = 0; i < count; i++)
+      register_shop_item(&shop_catalog_1750[i].item, shop_catalog_1750[i].type);
+    HLOGI("SHOP", "registered %zu 1.75.0 shop items", count);
+    return;
+  }
+
+  const size_t count = sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]);
+  for (size_t i = 0; i < count; i++) {
+    const ShopCatalogItem *item = &original_shop_catalog[i];
+    register_shop_item(item, item->gems ? IAP_TYPE_GEMS
+                             : item->paints ? IAP_TYPE_PAINTS : IAP_TYPE_COINS);
   }
 }
 
