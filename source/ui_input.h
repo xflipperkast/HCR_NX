@@ -39,6 +39,7 @@ typedef enum {
   UI_CTX_GAME_MENU,   // GameLayer result-style menu shown (GameLayer+389)
   UI_CTX_PAUSED,      // GameLayer pause screen shown
   UI_CTX_GAME_POPUP,  // GameLayer popup: SECOND CHANCE! / end-of-run prompt
+  UI_CTX_GAME_DIALOG, // GameLayer two-button dialog: BONUS REWARD!
 } UiContext;
 
 typedef struct {

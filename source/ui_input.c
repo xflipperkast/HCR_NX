@@ -24,6 +24,14 @@
  *     GameLayer+2211 without +2285 is the end-of-run prompt (any direction or
  *     confirm continues). Both read the generic flags; B must be BUTTON_B there,
  *     because keypad BACK would pause instead of declining.
+ *   - Before all of that, the poll hands the flags to a GameLayer dialog if one
+ *     is up: GameLayer+1920 (two-button dialog, poll 0x7b5ccc, the BONUS
+ *     REWARD! popup) or GameLayer+1928 (UIBonusRewardDialog, poll 0x7ac890,
+ *     the new-UI version chosen by remote config). Confirm presses the
+ *     highlighted button, back presses the decline one, so B must be BUTTON_B.
+ *     If such a dialog ever shows while GameLayer+389 is set, the generic flags
+ *     are not written and the dialog will not react; the log says "game-dialog"
+ *     either way.
  * onControllerConnectionEvent(connected, type) accepts types 2..5; 2 and 3 are
  * MOGA Pro / MOGA Pocket (they show MOGA guide popups), 4 adds TV-remote keys.
  * 5 is a plain controller with no special UI.
@@ -53,12 +61,14 @@ typedef struct {
   size_t owner_end_block;    // GameLayer: suppresses the end-of-run prompt (byte)
   size_t owner_pause_node;   // GameLayer: cocos2d::Node *pause panel
   size_t node_visible_vslot; // byte offset of Node::isVisible in the vtable
+  size_t owner_dialog;       // GameLayer: two-button dialog pointer
+  size_t owner_new_dialog;   // GameLayer: UIBonusRewardDialog pointer
   // code words checked before trusting the offsets above
-  struct { uintptr_t off; uint32_t word; } check[12];
+  struct { uintptr_t off; uint32_t word; } check[18];
 } UiBuild;
 
 static const UiBuild ui_builds[] = {
-  { 0xa98000, 0xa2f680, 389, 2208, 2211, 2285, 680, 192, {
+  { 0xa98000, 0xa2f680, 389, 2208, 2211, 2285, 680, 192, 1920, 1928, {
       { 0x4c0670, 0xf0002b68u },  // getFocusOwner: adrp x8, owner page
       { 0x4c0674, 0xf9434100u },  //                ldr  x0, [x8, #0x680]
       { 0x4be8c0, 0x9400076cu },  // onControllerKeyEvent: bl getFocusOwner
@@ -71,6 +81,12 @@ static const UiBuild ui_builds[] = {
       { 0x4c831c, 0x3963b668u },  //                ldrb w8, [x19, #2285]
       { 0x4c832c, 0x39628268u },  //                ldrb w8, [x19, #2208]
       { 0x4d62d0, 0x39228269u },  // second chance: strb w9, [x19, #2208]
+      { 0x4c82a0, 0x39604008u },  // GameLayer poll: ldrb w8, [x0, #2064]
+      { 0x4c82ac, 0xf943c000u },  //                ldr  x0, [x0, #1920]
+      { 0x4c82b4, 0x940bb686u },  //                bl   0x7b5ccc (dialog poll)
+      { 0x4c82bc, 0xf943c660u },  //                ldr  x0, [x19, #1928]
+      { 0x4c82c4, 0x940b9173u },  //                bl   0x7ac890 (new dialog poll)
+      { 0x4cc668, 0xf903c260u },  // bonus reward: str  x0, [x19, #1920]
   } },
 };
 
@@ -99,6 +115,7 @@ const char *ui_context_name(UiContext ctx) {
     case UI_CTX_GAME_MENU: return "game-menu";
     case UI_CTX_PAUSED:    return "paused";
     case UI_CTX_GAME_POPUP: return "game-popup";
+    case UI_CTX_GAME_DIALOG: return "game-dialog";
     default:               return "legacy";
   }
 }
@@ -159,6 +176,10 @@ static UiContext detect_context(void) {
       *(const uint8_t *const volatile *)(s.fn.base + s.build->owner_slot);
   if (!owner) return UI_CTX_MENU;
   const volatile uint8_t *flags = (const volatile uint8_t *)owner;
+  // A dialog is drawn on top of everything, and the poll serves it first.
+  if (*(void *const volatile *)(owner + s.build->owner_dialog) ||
+      *(void *const volatile *)(owner + s.build->owner_new_dialog))
+    return UI_CTX_GAME_DIALOG;
   if (flags[s.build->owner_menu_flag])
     return UI_CTX_GAME_MENU;
   // Same order as GameLayer's poll: its popups win over the pause panel.
