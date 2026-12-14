@@ -14,8 +14,18 @@
 
 #include "util.h"
 #include "error.h"
+#include "crash.h"
 
 void fatal_error(const char *fmt, ...) {
+  {
+    char msg[768];
+    va_list rl;
+    va_start(rl, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, rl);
+    va_end(rl);
+    hcr_crash_report((uintptr_t)__builtin_return_address(0), "fatal_error: %s", msg);
+  }
+
   PadState pad;
   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
   padInitializeDefault(&pad);
@@ -38,5 +48,9 @@ void fatal_error(const char *fmt, ...) {
   }
 
   consoleExit(NULL);
+  // Once libgame.so has started its own threads, returning to hbloader would
+  // unmap code those threads still run. End the whole process instead.
+  if (hcr_crash_game_started())
+    hcr_terminate_process();
   exit(1);
 }

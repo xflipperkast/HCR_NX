@@ -30,6 +30,9 @@
 #include "opensles.h"
 #include "installer.h"
 #include "hcr_http.h"
+#include "crash.h"
+#include "hcr_log.h"
+#include "ui_input.h"
 
 static void *heap_so_base = NULL;
 static size_t heap_so_limit = 0;
@@ -43,7 +46,7 @@ alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
 
 void __libnx_exception_handler(ThreadExceptionDump *ctx) {
-  (void)ctx;
+  hcr_crash_report_exception(ctx);
   svcExitProcess();
 }
 
@@ -196,15 +199,23 @@ static void (*nativeConsentInfoFinished)(void *env, void *cls);
 static void (*nativeConsentFlowFinished)(void *env, void *cls);
 static void (*nativeReturnPopupOfferJson)(void *env, void *cls, void *json);
 static void (*nativeReturnMissionJson)(void *env, void *cls, void *json);
+// MainActivity.setInAppItem(String x5, boolean x5, int bundle, int itemType).
+// 1.71.1's Java passes no itemType and 1.75.0's native code ignores it; it is
+// passed anyway so the call matches the 1.75.0 Java signature.
 static void (*nativeSetInAppItem)(void *env, void *cls,
     void *id, void *price, void *amount, void *bonus, void *icon,
     uint8_t ad_free, uint8_t unknown, uint8_t special,
-    uint8_t gems, uint8_t paints, int bundle);
+    uint8_t gems, uint8_t paints, int bundle, int item_type);
+// 1.75.0 only: NewBillingHandle.initIapItem calls this for OneTimeUse items.
+static void (*nativeSetInAppItemType)(void *env, void *cls, void *id, int item_type);
 static void (*nativeSetInAppItemPrice)(void *env, void *cls, void *id, void *price);
 static void (*nativeSetInAppItemCurrencyCode)(void *env, void *cls, void *id, void *currency);
 // HCR's own Android controller bridge: (keyCode, pressed). Unlike
 // Cocos2dxRenderer.nativeKeyDown this receives both press and release.
 static void (*nativeHcrControllerKeyEvent)(void *env, void *cls, int keycode, int pressed);
+// HCR's controller (dis)connection bridge: (connected, type). Wakes the game's
+// own controller menu-navigation layer; see ui_input.c.
+static void (*nativeHcrControllerConnection)(void *env, void *cls, uint8_t connected, int type);
 // cocos GameControllerAdapter signatures: the first arg after (env,cls) is the
 // controller's vendor-name jstring, used to look the controller up -- passing
 // anything else drops the event.
@@ -253,12 +264,16 @@ static void resolve_entry_points(void) {
       "Java_com_fingersoft_game_MainActivity_returnMissionJson");
   RESOLVE_OPTIONAL(nativeSetInAppItem,
       "Java_com_fingersoft_game_MainActivity_setInAppItem");
+  RESOLVE_OPTIONAL(nativeSetInAppItemType,
+      "Java_com_fingersoft_game_MainActivity_setInAppItemType");
   RESOLVE_OPTIONAL(nativeSetInAppItemPrice,
       "Java_com_fingersoft_game_MainActivity_setInAppItemPrice");
   RESOLVE_OPTIONAL(nativeSetInAppItemCurrencyCode,
       "Java_com_fingersoft_game_MainActivity_setInAppItemCurrencyCode");
   RESOLVE_OPTIONAL(nativeHcrControllerKeyEvent,
       "Java_com_fingersoft_game_MainActivity_onControllerKeyEvent");
+  RESOLVE_OPTIONAL(nativeHcrControllerConnection,
+      "Java_com_fingersoft_game_MainActivity_onControllerConnectionEvent");
 #define GC "Java_org_cocos2dx_lib_GameControllerAdapter_"
   RESOLVE_OPTIONAL(nativeControllerConnected, GC "nativeControllerConnected");
   RESOLVE_OPTIONAL(nativeControllerButtonEvent, GC "nativeControllerButtonEvent");
@@ -277,7 +292,7 @@ typedef struct {
   int bundle;
 } ShopCatalogItem;
 
-// Exact catalog from NewBillingHandle.Init() in classes2.dex. Android invokes
+// Exact 1.71.1 catalog from NewBillingHandle.Init() in classes2.dex. Android invokes
 // setInAppItem() for these 69 entries before connecting to Google Play. This
 // port does not execute Dalvik bytecode, so replay that required Java->native
 // initialization directly; otherwise the native shop indexes an empty vector.
@@ -355,9 +370,134 @@ static const ShopCatalogItem original_shop_catalog[] = {
 _Static_assert(sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]) == 69,
                "classes2.dex shop catalog count changed");
 
+// NewBillingHandle$IapItemType ordinals (1.75.0 classes.dex).
+enum {
+  IAP_TYPE_NONE, IAP_TYPE_GEMS, IAP_TYPE_PAINTS, IAP_TYPE_COINS,
+  IAP_TYPE_ADSKIPS, IAP_TYPE_SPECIAL_OFFER, IAP_TYPE_ONE_TIME_USE,
+};
+
+typedef struct {
+  ShopCatalogItem item;
+  int type;  // IAP_TYPE_*: initIapItem's explicit type, else Gems/Paints/Coins
+} ShopCatalogItemTyped;
+
+// Exact 1.75.0 catalog: the 92 initIapItem() calls of NewBillingHandle.Init()
+// in classes.dex, in call order. 1.75.0's ShopView picks its rows by counting
+// back from the end of this list, so registering the shorter 1.71.1 catalog
+// makes it index before the start of the vector and crash (GET COINS).
+// Ad-skip amounts are AdSkipsUtils.getStoreItemAmounts()'s built-in defaults.
+static const ShopCatalogItemTyped shop_catalog_1750[] = {
+  { { "com.fingersoft.hillclimb.adfree_t1", "", "coin0", 100000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_t2", "", "coin1", 300000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_t3", "", "coin2", 500000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_150000coins", "", "coin0", 150000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_300000coins", "+25%", "coin1", 300000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_750000coins", "+99%", "coin2", 750000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_2000000coins", "+166%", "coin3", 2000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_4000000coins", "+212%", "coin4", 4000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_8000000coins", "+308%", "coin5", 8000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.adfree_20000000coins", "+431%", "coin6", 20000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_300000coins", "", "coin0", 300000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_600000coins", "+25%", "coin1", 600000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_1500000coins", "+99%", "coin2", 1500000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_4000000coins", "+166%", "coin3", 4000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_8000000coins", "+212%", "coin4", 8000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_16000000coins", "+308%", "coin5", 16000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_40000000coins", "+431%", "coin6", 40000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_600000coins", "", "coin1", 600000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_1200000coins", "+25%", "coin1", 1200000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_3000000coins", "+99%", "coin2", 3000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_8000000coins", "+166%", "coin3", 8000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_16000000coins", "+212%", "coin4", 16000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_32000000coins", "+308%", "coin5", 32000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap3.adfree_80000000coins", "+431%", "coin6", 80000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_1200000coins", "", "coin1", 1200000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_2400000coins", "+25%", "coin1", 2400000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_6000000coins", "+99%", "coin2", 6000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_16000000coins", "+166%", "coin3", 16000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_32000000coins", "+212%", "coin4", 32000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_64000000coins", "+308%", "coin5", 64000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap4.adfree_160000000coins", "+431%", "coin6", 160000000, 0, 0, 0, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_500gems", "", "diamond1", 500, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_2000gems", "+132%", "diamond2", 2000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_5000gems", "+199%", "diamond3", 5000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_11000gems", "+219%", "diamond4", 11000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_23000gems", "+305%", "diamond5", 23000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap2.adfree_40000gems", "+318%", "diamond6", 40000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_1000gems", "", "diamond1", 1000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_3000gems", "+99%", "diamond2", 3000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_6000gems", "+119%", "diamond3", 6000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_15000gems", "+149%", "diamond4", 15000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_26000gems", "+172%", "diamond5", 26000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_50000gems", "+199%", "diamond6", 50000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_1000gems_v2", "", "diamond1", 1000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_3000gems_v2", "+99%", "diamond2", 3000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.iap1.adfree_6000gems_v2", "+119%", "diamond3", 6000, 0, 0, 0, 1, 0, 0 }, 1 },
+  { { "com.fingersoft.hillclimb.paint1", "", "paint1", 60, 0, 0, 0, 0, 1, 0 }, 2 },
+  { { "com.fingersoft.hillclimb.paint2", "", "paint2", 160, 0, 0, 0, 0, 1, 0 }, 2 },
+  { { "com.fingersoft.hillclimb.paint3", "", "paint3", 330, 0, 0, 0, 0, 1, 0 }, 2 },
+  { { "com.fingersoft.hillclimb.quest.t1", "", "coin0", 100000, 0, 0, 0, 0, 0, 0 }, 6 },
+  { { "com.fingersoft.hillclimb.quest.st1", "", "", 0, 0, 0, 0, 0, 0, 510 }, 6 },
+  { { "com.fingersoft.hillclimb.quest.st2", "", "", 0, 0, 0, 0, 0, 0, 511 }, 6 },
+  { { "com.fingersoft.hillclimb.specialoffer1", "", "coin2", 100000000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.specialoffer2", "", "coin2", 20000000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.specialoffer3", "", "coin2", 5000000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.specialoffer1gems", "+232%", "diamond2", 30000, 0, 0, 1, 0, 0, 0 }, 3 },
+  { { "com.fingersoft.hillclimb.special_garage1", "", "bundle1", 0, 0, 0, 0, 1, 0, 1 }, 1 },
+  { { "com.fingersoft.hillclimb.special_garage2", "", "bundle1", 0, 0, 0, 0, 1, 0, 2 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle10", "", "", 0, 0, 0, 0, 1, 0, 10 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle11", "", "", 0, 0, 0, 0, 1, 0, 11 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle12", "", "", 0, 0, 0, 0, 1, 0, 12 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle13", "", "", 0, 0, 0, 0, 1, 0, 13 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle14", "", "", 0, 0, 0, 0, 1, 0, 14 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle15", "", "", 0, 0, 0, 0, 1, 0, 15 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle16", "", "", 0, 0, 0, 0, 1, 0, 16 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle17", "", "", 0, 0, 0, 0, 1, 0, 17 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle18", "", "", 0, 0, 0, 0, 1, 0, 18 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle19", "", "", 0, 0, 0, 0, 1, 0, 19 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle20", "", "", 0, 0, 0, 0, 1, 0, 20 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle21", "", "", 0, 0, 0, 0, 1, 0, 21 }, 1 },
+  { { "com.fingersoft.hillclimb.bundle22", "", "", 0, 0, 0, 0, 0, 0, 22 }, 3 },
+  { { "com.fingersoft.hillclimb.bundle23", "", "", 0, 0, 0, 0, 0, 0, 23 }, 3 },
+  { { "com.fingersoft.hillclimb.bundle24", "", "", 0, 0, 0, 0, 0, 0, 24 }, 3 },
+  { { "com.fingersoft.hillclimb.bundle24_v2", "", "", 0, 0, 0, 0, 0, 0, 24 }, 3 },
+  { { "com.fingersoft.hillclimb.vehicles141021", "", "", 0, 0, 0, 0, 1, 0, 996 }, 1 },
+  { { "com.fingersoft.hillclimb.stages141021", "", "", 0, 0, 0, 0, 1, 0, 997 }, 1 },
+  { { "com.fingersoft.hillclimb.vehiclesstages141021", "", "", 0, 0, 0, 0, 1, 0, 998 }, 1 },
+  { { "com.fingersoft.hillclimb.offer.starterbigfinger", "", "", 0, 0, 0, 0, 1, 0, 501 }, 5 },
+  { { "com.fingersoft.hillclimb.offer.starterracecar", "", "", 0, 0, 0, 0, 1, 0, 502 }, 5 },
+  { { "com.fingersoft.hillclimb.offer.adskipsbundle1", "", "", 0, 0, 0, 0, 1, 0, 503 }, 5 },
+  { { "com.fingersoft.hillclimb.offer.ufo1", "", "", 0, 0, 0, 0, 1, 0, 504 }, 5 },
+  { { "com.fingersoft.hillclimb.upgrade.vehicle.small", "", "", 0, 0, 0, 0, 1, 0, 505 }, 5 },
+  { { "com.fingersoft.hillclimb.upgrade.vehicle.medium", "", "", 0, 0, 0, 0, 1, 0, 506 }, 5 },
+  { { "com.fingersoft.hillclimb.upgrade.vehicle.large", "", "", 0, 0, 0, 0, 1, 0, 507 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.small", "", "", 0, 0, 0, 0, 1, 0, 508 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.large", "", "", 0, 0, 0, 0, 1, 0, 509 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.small_v2", "", "", 0, 0, 0, 0, 1, 0, 508 }, 5 },
+  { { "com.fingersoft.hillclimb.coffee.large_v2", "", "", 0, 0, 0, 0, 1, 0, 509 }, 5 },
+  { { "com.fingersoft.hillclimb.pass.xmas01", "", "", 0, 0, 0, 0, 1, 0, 512 }, 5 },
+  { { "com.fingersoft.hillclimb.adskips1", "", "offer-adskips-small", 15, 0, 0, 0, 0, 0, 0 }, 4 },
+  { { "com.fingersoft.hillclimb.adskips2", "", "offer-adskips-medium", 45, 0, 0, 0, 0, 0, 0 }, 4 },
+  { { "com.fingersoft.hillclimb.adskips3", "", "offer-adskips-large", 300, 0, 0, 0, 0, 0, 0 }, 4 },
+};
+_Static_assert(sizeof(shop_catalog_1750) / sizeof(shop_catalog_1750[0]) == 92,
+               "1.75.0 classes.dex shop catalog count changed");
+
+// Image sizes identify which libgame.so build is loaded.
+#define HCR_LOAD_SIZE_1711_ORIGINAL 0x817000
+#define HCR_LOAD_SIZE_1711_MODDED   0x8da000
+#define HCR_LOAD_SIZE_1750_ORIGINAL 0xa98000
+
 int hcr_lookup_shop_reward(const char *id, HcrShopReward *reward) {
   if (!id || !reward)
     return 0;
+
+  // 1.75.0: the shop is listed so native code can index it, but grants nothing.
+  if (game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL) {
+    reward->kind = HCR_SHOP_REWARD_NONE;
+    reward->amount = 0;
+    return 0;
+  }
 
   const size_t count = sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]);
   for (size_t i = 0; i < count; i++) {
@@ -398,9 +538,13 @@ static void format_shop_amount(char out[24], int value) {
   out[dst] = 0;
 }
 
+static const char *offline_shop_price(void) {
+  return game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL ? "N/A" : "FREE";
+}
+
 static void set_offline_shop_price(const char *id) {
   void *id_ref = jni_make_string(id);
-  void *price_ref = jni_make_string("FREE");
+  void *price_ref = jni_make_string(offline_shop_price());
   void *currency_ref = jni_make_string("");
   nativeSetInAppItemPrice(fake_env, jni_make_thiz(), id_ref, price_ref);
   nativeSetInAppItemCurrencyCode(fake_env, jni_make_thiz(), id_ref, currency_ref);
@@ -415,39 +559,34 @@ static void set_offline_shop_price(const char *id) {
 static void initialize_offline_popup_offer(const char *id) {
   if (!id || !*id || !nativeSetInAppItem) return;
   void *args[5] = {
-    jni_make_string(id), jni_make_string("FREE"), jni_make_string(""),
+    jni_make_string(id), jni_make_string(offline_shop_price()), jni_make_string(""),
     jni_make_string(""), jni_make_string(""),
   };
   nativeSetInAppItem(fake_env, jni_make_thiz(), args[0], args[1], args[2], args[3], args[4],
-      0, 0, 0, 0, 1, 999);
+      0, 0, 0, 0, 1, 999, IAP_TYPE_GEMS);
   for (size_t i = 0; i < 5; i++) jni_delete_local_ref(args[i]);
   set_offline_shop_price(id);
 }
 
-static void initialize_original_shop_catalog(void) {
-  if (game_mod.load_size != 0x817000) return;
-  if (!nativeSetInAppItem || !nativeSetInAppItemPrice ||
-      !nativeSetInAppItemCurrencyCode)
-    fatal_error("Original HCR shop exports are missing.");
-
-  const size_t count = sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]);
-  char format_check[24];
-  format_shop_amount(format_check, 1000000);
-  if (strcmp(format_check, "1 000 000"))
-    fatal_error("Shop amount formatter self-check failed.");
-  for (size_t i = 0; i < count; i++) {
-    const ShopCatalogItem *item = &original_shop_catalog[i];
+static void register_shop_item(const ShopCatalogItem *item, int type) {
+  // initIapItem order: setInAppItemType (OneTimeUse only), then setInAppItem.
+  if (type == IAP_TYPE_ONE_TIME_USE && nativeSetInAppItemType) {
+    void *id_ref = jni_make_string(item->id);
+    nativeSetInAppItemType(fake_env, jni_make_thiz(), id_ref, type);
+    jni_delete_local_ref(id_ref);
+  }
+  {
     char amount[24];
     format_shop_amount(amount, item->amount);
 
     void *args[5] = {
-      jni_make_string(item->id), jni_make_string("FREE"),
+      jni_make_string(item->id), jni_make_string(offline_shop_price()),
       jni_make_string(amount), jni_make_string(item->bonus),
       jni_make_string(item->icon),
     };
     nativeSetInAppItem(fake_env, jni_make_thiz(), args[0], args[1], args[2], args[3], args[4],
         item->ad_free, item->unknown, item->special,
-        item->gems, item->paints, item->bundle);
+        item->gems, item->paints, item->bundle, type);
     for (size_t j = 0; j < 5; j++) jni_delete_local_ref(args[j]);
     // The APK fills these fields later through Google Play's async product
     // query. Supply its own documented fallback immediately on Switch.
@@ -455,12 +594,40 @@ static void initialize_original_shop_catalog(void) {
   }
 }
 
-// HCR 1.71.1's offline startup can construct no daily-event card, then pass
-// that null card to cocos2d::Node::addChild. Android's Java layer normally
-// supplies the event before this UI path runs. Keep every non-null addChild
-// call intact and return only from this assertion-only null path.
+static void initialize_original_shop_catalog(void) {
+  if (game_mod.load_size != HCR_LOAD_SIZE_1711_ORIGINAL &&
+      game_mod.load_size != HCR_LOAD_SIZE_1750_ORIGINAL) return;
+  if (!nativeSetInAppItem || !nativeSetInAppItemPrice ||
+      !nativeSetInAppItemCurrencyCode)
+    fatal_error("Original HCR shop exports are missing.");
+
+  char format_check[24];
+  format_shop_amount(format_check, 1000000);
+  if (strcmp(format_check, "1 000 000"))
+    fatal_error("Shop amount formatter self-check failed.");
+
+  if (game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL) {
+    const size_t count = sizeof(shop_catalog_1750) / sizeof(shop_catalog_1750[0]);
+    for (size_t i = 0; i < count; i++)
+      register_shop_item(&shop_catalog_1750[i].item, shop_catalog_1750[i].type);
+    HLOGI("SHOP", "registered %zu 1.75.0 shop items", count);
+    return;
+  }
+
+  const size_t count = sizeof(original_shop_catalog) / sizeof(original_shop_catalog[0]);
+  for (size_t i = 0; i < count; i++) {
+    const ShopCatalogItem *item = &original_shop_catalog[i];
+    register_shop_item(item, item->gems ? IAP_TYPE_GEMS
+                             : item->paints ? IAP_TYPE_PAINTS : IAP_TYPE_COINS);
+  }
+}
+
+// HCR's offline startup can construct no daily-event card, then pass that null
+// card to cocos2d::Node::addChild. Android's Java layer normally supplies the
+// event before this UI path runs. Keep every non-null addChild call intact and
+// return only from this assertion-only null path. The offset and first
+// instruction differ per build; never write one build's offset into another.
 static void patch_optional_daily_event_node(void) {
-  enum { HCR_NULL_CHILD_PATH = 0x66d824 };
   static const u32 null_return[] = {
     0xf9400bf5, // ldr x21, [sp, #16]
     0xa9424ff4, // ldp x20, x19, [sp, #32]
@@ -470,15 +637,23 @@ static void patch_optional_daily_event_node(void) {
     0xd503201f, 0xd503201f, 0xd503201f,
   };
   _Static_assert(sizeof(null_return) == 11 * sizeof(u32), "unexpected patch size");
-  // This guard is specific to the modded 1.71.1 binary. The original APK has
-  // a different image layout; never write an offset from another build into it.
-  if (game_mod.load_size != 0x8da000) {
+
+  size_t offset;
+  u32 first;
+  if (game_mod.load_size == HCR_LOAD_SIZE_1711_MODDED) {
+    offset = 0x66d824;
+    first = 0x90ffdb61u;
+  } else if (game_mod.load_size == HCR_LOAD_SIZE_1750_ORIGINAL) {
+    offset = 0x805814;
+    first = 0xb0ffd041u;
+  } else {
     return;
   }
-  u32 *site = (u32 *)((uintptr_t)game_mod.load_base + HCR_NULL_CHILD_PATH);
-  if (HCR_NULL_CHILD_PATH + sizeof(null_return) > game_mod.load_size ||
-      site[-1] != 0xb5000181u || site[0] != 0x90ffdb61u)
-    fatal_error("Unsupported HCR 1.71.1 libgame.so build.");
+
+  u32 *site = (u32 *)((uintptr_t)game_mod.load_base + offset);
+  if (offset + sizeof(null_return) > game_mod.load_size ||
+      site[-1] != 0xb5000181u || site[0] != first)
+    fatal_error("Unsupported libgame.so build.");
   memcpy(site, null_return, sizeof(null_return));
 }
 
@@ -526,7 +701,16 @@ static void update_input(void) {
   // nativeKeyDown entry point only handles KEYCODE_BACK (4) and KEYCODE_MENU
   // (82), so START (108) is ignored. Route + through BACK, which reaches HCR's
   // normal keypad-back path used by the in-game pause/back flow.
-  if ((pressed & HidNpadButton_Plus) && nativeKeyDown) {
+  //
+  // With the native menu layer (ui_input.c) active, A/B/D-pad/left stick drive
+  // menu focus outside of driving, and both + and - pause while driving.
+  HidTouchScreenState st = {0};
+  int nt = hidGetTouchScreenStates(&st, 1) ? st.count : 0;
+  const UiFrame ui = ui_input_update(b, padGetStickPos(&pad, 0).x,
+                                     padGetStickPos(&pad, 0).y, nt > 0);
+  const int legacy = ui.ctx == UI_CTX_LEGACY;
+
+  if (legacy && (pressed & HidNpadButton_Plus) && nativeKeyDown) {
     nativeKeyDown(fake_env, renderer_cls, AKEYCODE_BACK);
   }
 
@@ -553,7 +737,7 @@ static void update_input(void) {
       {HidNpadButton_Minus, AKEYCODE_BUTTON_SELECT},
     };
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
-      if (pressed & keys[i].button)
+      if ((pressed & keys[i].button) && (legacy || keys[i].button != HidNpadButton_Minus))
         nativeKeyDown(fake_env, renderer_cls, keys[i].keycode);
   }
 
@@ -569,7 +753,7 @@ static void update_input(void) {
   if (sy > -dz && sy < dz) sy = 0.0f;
   if (sx > 1.f) sx = 1.f; else if (sx < -1.f) sx = -1.f;
   if (sy > 1.f) sy = 1.f; else if (sy < -1.f) sy = -1.f;
-  int stick_move = (sx != 0.0f || sy != 0.0f);
+  int stick_move = ui.allow_drive_stick && (sx != 0.0f || sy != 0.0f);
 
   // --- hidden right-stick cursor ---------------------------------------------
   {
@@ -591,8 +775,6 @@ static void update_input(void) {
   TouchPtr pnew[4] = {{0}};
 
   // pointer 0: real touchscreen (now with proper move, so drag works)
-  HidTouchScreenState st = {0};
-  int nt = hidGetTouchScreenStates(&st, 1) ? st.count : 0;
   if (nt > 0) {
     pnew[0].active = 1;
     pnew[0].x = clampf(st.touches[0].x * (screen_width / 1280.0f), 0, screen_width);
@@ -619,12 +801,13 @@ static void update_input(void) {
 
   // HCR's native controls are touchscreen buttons at the bottom corners.
   // Map Switch controls to held pedal touches: ZL or B = brake, ZR or A = gas.
-  if (b & (HidNpadButton_ZL | HidNpadButton_B)) {
+  // ui.drive_buttons drops A/B outside of driving when menu navigation is on.
+  if (ui.drive_buttons & (HidNpadButton_ZL | HidNpadButton_B)) {
     pnew[2].active = 1;
     pnew[2].x = screen_width * 0.16f;
     pnew[2].y = screen_height * 0.82f;
   }
-  if (b & (HidNpadButton_ZR | HidNpadButton_A)) {
+  if (ui.drive_buttons & (HidNpadButton_ZR | HidNpadButton_A)) {
     pnew[3].active = 1;
     pnew[3].x = screen_width * 0.84f;
     pnew[3].y = screen_height * 0.82f;
@@ -661,6 +844,32 @@ static void update_input(void) {
 }
 
 int main(void) {
+  hcr_log_init();
+  {
+    extern char *fake_heap_start;
+    extern char *fake_heap_end;
+    HLOGI("BOOT", "hcr_nx start, applet_type=%d heap=%zu MiB so_reserve=%zu MiB",
+          (int)appletGetAppletType(),
+          (size_t)(fake_heap_end - fake_heap_start) >> 20, heap_so_limit >> 20);
+  }
+
+  // Applet (album) mode only gets the small library-applet memory pool:
+  // libgame.so runs out of memory (operator new -> std::bad_alloc ->
+  // std::terminate -> abort) a few seconds after start, and on current
+  // firmware qlaunch aborts (2144-0001) when the library applet dies.
+  // Stop here, before the game starts any thread, so the exit stays clean.
+  const AppletType applet_type = appletGetAppletType();
+  if (applet_type != AppletType_Application &&
+      applet_type != AppletType_SystemApplication) {
+    HLOGE("BOOT", "refusing to start in applet mode (applet_type=%d)", (int)applet_type);
+    hcr_log_flush();
+    fatal_error("hcr_nx is running in applet mode (Album / applet_type=%d).\n\n"
+                "Applet mode does not have enough memory for the game.\n"
+                "Start it through a title override instead:\n"
+                "hold R while launching any installed game, then pick\n"
+                "hcr_nx from the Homebrew Menu.", (int)applet_type);
+  }
+
   if (read_config(CONFIG_NAME) != 0)
     write_config(CONFIG_NAME);
 
@@ -681,6 +890,9 @@ int main(void) {
   so_remaining = heap_so_limit;
   if (load_module(&game_mod, SO_NAME) < 0)
     fatal_error("Could not load\n%s.", SO_NAME);
+  hcr_crash_set_game_module((uintptr_t)game_mod.load_virtbase, game_mod.load_size);
+  HLOGI("BOOT", "libgame.so mapped at %p size=0x%zx", game_mod.load_virtbase,
+        game_mod.load_size);
 
   // libgame.so bundles its C++ runtime; only its Android/Bionic imports need shims.
   if (vpl_resolve_imports(&game_mod) != 0)
@@ -695,6 +907,8 @@ int main(void) {
 
   tls_setup_guard();
 
+  // From here libgame.so may own threads that are never joined.
+  hcr_crash_set_game_started();
   so_execute_init_array(&game_mod);
   so_free_temp(&game_mod);
 
@@ -750,6 +964,20 @@ int main(void) {
     nativeControllerConnected(fake_env, renderer_cls, g_ctrl_name, 0);
   }
 
+  // Wake HCR's own controller menu navigation (1.75.0); other builds keep the
+  // legacy touch-corner mapping.
+  {
+    const UiInputInit ui_init = {
+      .env = fake_env, .cls = renderer_cls,
+      .key_event = nativeHcrControllerKeyEvent,
+      .connect = nativeHcrControllerConnection,
+      .key_down = nativeKeyDown,
+      .base = (uintptr_t)game_mod.load_virtbase,
+      .load_size = game_mod.load_size,
+    };
+    ui_input_init(&ui_init);
+  }
+
   // Startup-only completion gates have now been delivered. From this point on
   // pthread condition waits should block normally rather than use startup
   // compatibility wakeups.
@@ -773,7 +1001,10 @@ int main(void) {
   hcr_http_exit();
   plExit();
 
-  extern void NX_NORETURN __libnx_exit(int rc);
-  __libnx_exit(0);
+  // Do not return to hbloader: libgame.so threads are still alive and would
+  // run on top of the unmapped NRO. Terminate the whole process instead.
+  HLOGI("BOOT", "normal exit");
+  hcr_log_shutdown();
+  hcr_terminate_process();
   return 0;
 }

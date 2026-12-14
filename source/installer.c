@@ -28,6 +28,7 @@ typedef struct {
   char name[ZIP_NAME_MAX];
   uint16_t flags;
   uint16_t method;
+  uint32_t crc32;
   uint32_t compressed_size;
   uint32_t uncompressed_size;
   uint32_t local_offset;
@@ -169,8 +170,21 @@ static int required_files_present(void) {
 
 static int file_matches_entry(const char *path, const ZipEntry *entry) {
   struct stat st;
-  return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
-         (uint64_t)st.st_size == entry->uncompressed_size;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+      (uint64_t)st.st_size != entry->uncompressed_size)
+    return 0;
+
+  // A newer APK can change a file without changing its size.
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  uint8_t buffer[4096];
+  uLong crc = crc32(0L, Z_NULL, 0);
+  size_t got;
+  while ((got = fread(buffer, 1, sizeof(buffer), f)) > 0)
+    crc = crc32(crc, buffer, (uInt)got);
+  const int ok = !ferror(f);
+  fclose(f);
+  return ok && (uint32_t)crc == entry->crc32;
 }
 
 static int zip_open(ZipArchive *archive, const char *path) {
@@ -222,6 +236,7 @@ static int zip_visit(ZipArchive *archive, ZipVisitor visitor, void *user) {
     if (!name_len || name_len >= ZIP_NAME_MAX) return -1;
     ZipEntry entry = {
         .flags = rd16(header + 8), .method = rd16(header + 10),
+        .crc32 = rd32(header + 16),
         .compressed_size = rd32(header + 20), .uncompressed_size = rd32(header + 24),
         .local_offset = rd32(header + 42),
     };

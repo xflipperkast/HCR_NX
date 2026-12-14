@@ -178,7 +178,7 @@ static void enqueue(HcrHttpKind kind, const char *url) {
   curl_easy_setopt(request->curl, CURLOPT_WRITEDATA, &request->response);
   curl_easy_setopt(request->curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(request->curl, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(request->curl, CURLOPT_USERAGENT, "Hill Climb Racing/1.71.1 (Nintendo Switch)");
+  curl_easy_setopt(request->curl, CURLOPT_USERAGENT, "Hill Climb Racing/1.75.0 (Nintendo Switch)");
   curl_easy_setopt(request->curl, CURLOPT_CONNECTTIMEOUT_MS, 250L);
   curl_easy_setopt(request->curl, CURLOPT_TIMEOUT_MS, 1000L);
   /* Homebrew has no system CA store; encryption remains enabled, but no CA validation is possible. */
